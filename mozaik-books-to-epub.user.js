@@ -612,7 +612,8 @@
     const uid = firstByName(epub.doc, 'identifier')?.textContent.trim() || title;
     epub.merged.set(ncxPath, buildNcx(entries, title, uid));
 
-    if (!(Number.parseFloat(epub.doc.documentElement.getAttribute('version')) >= 3)) return;
+    const version = Number.parseFloat(epub.doc.documentElement.getAttribute('version'));
+    if (Number.isNaN(version) || version < 3) return;
     const nav = items.find((item) => /\bnav\b/.test(item.getAttribute('properties') || ''));
     let navPath = nav && resolvePath(epub.path, nav.getAttribute('href') || '');
     if (!nav) {

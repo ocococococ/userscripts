@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Google Maps Saved List to GPX
 // @namespace    local.google-maps-gpx
-// @version      0.2.1
+// @version      0.2.2
 // @description  Export the saved list currently loaded in Google Maps as GPX.
 // @homepageURL  https://github.com/ocococococ/userscripts
 // @downloadURL  https://raw.githubusercontent.com/ocococococ/userscripts/main/google-maps-saved-list-to-gpx.user.js
@@ -42,7 +42,8 @@
     }
 
     format() {
-      return this.value.toFixed(8).replace(/\.?0+$/, "");
+      const fixed = this.value.toFixed(8);
+      return fixed.includes(".") ? fixed.replace(/0{1,8}$/, "").replace(/\.$/, "") : fixed;
     }
 
     toString() {
@@ -120,7 +121,7 @@
       "  xmlns=\"http://www.topografix.com/GPX/1/1\"",
       "  xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"",
       "  xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 " +
-        "http://www.topografix.com/GPX/1/1/gpx.xsd\"",
+        "https://www.topografix.com/GPX/1/1/gpx.xsd\"",
       ">",
       "  <metadata>",
       `    <name>${escapedTitle}</name>`,
@@ -200,6 +201,15 @@
     );
   }
 
+  async function captureFetchResponse(response, url) {
+    try {
+      const text = await response.clone().text();
+      handleEntityListText(text, url);
+    } catch (error) {
+      updatePanel(error);
+    }
+  }
+
   function patchFetch() {
     if (typeof window.fetch !== "function") {
       return;
@@ -210,13 +220,7 @@
       const url = requestUrl(input);
       return originalFetch.call(this, input, init).then((response) => {
         if (isEntityListUrl(url)) {
-          response.clone().text().then((text) => {
-            try {
-              handleEntityListText(text, url);
-            } catch (error) {
-              updatePanel(error);
-            }
-          }).catch((error) => updatePanel(error));
+          void captureFetchResponse(response, url);
         }
         return response;
       });
