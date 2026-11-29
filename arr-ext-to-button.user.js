@@ -1,25 +1,30 @@
   // ==UserScript==
   // @name         Sonarr/Radarr/Lidarr - ext.to Button
   // @namespace    local.arr-ext-to-button
-  // @version      1.3.2
+  // @version      1.3.3
   // @description  Adds a button on Sonarr series pages, Radarr movie pages (via IMDb ID) and Lidarr album pages (via artist/album search) that opens ext.to
   // @homepageURL  https://github.com/ocococococ/userscripts
   // @downloadURL  https://raw.githubusercontent.com/ocococococ/userscripts/main/arr-ext-to-button.user.js
   // @updateURL    https://raw.githubusercontent.com/ocococococ/userscripts/main/arr-ext-to-button.user.js
-  // @match        http://videostation.local:8989/series/*
-  // @match        http://videostation.local:8310/movie/*
-  // @match        http://videostation.local:8686/album/*
+  // @match        http://videostation.local/*
   // @grant        GM_getValue
   // @grant        GM_setValue
+  // @grant        window.onurlchange
   // @run-at       document-idle
   // ==/UserScript==
 
   (function () {
     'use strict';
 
+    const { port } = location;
+    if (!['8989', '8310', '8686'].includes(port)) return;
+
     const BUTTON_CLASS = 'exttoimdb-button';
-    const IMDB_LINK_SELECTOR = 'a[href*="imdb.com/title/tt"]';
+    const IMDB_LINK_SELECTOR = 'a[href*="imdb.com/title/tt" i]';
     const IMDB_ID_RE = /imdb\.com\/title\/(tt\d+)/i;
+    const IMDB_PAGE_RE = port === '8989' ? /^\/series\/[^/]+/ : /^\/movie\/[^/]+/;
+    const LINK_BLOCK_SELECTOR = '[class*="DetailsLinks"][class*="linkBlock"]';
+    const imdbButtons = new Map();
 
     function extractImdbId(href) {
       const match = href.match(IMDB_ID_RE);
@@ -34,6 +39,11 @@
       button.href = href;
       button.target = '_blank';
       button.rel = 'noopener noreferrer';
+      return button;
+    }
+
+    function createStyledButton(href, label, title) {
+      const button = createButton(href, label, title);
       button.style.cssText = [
         'display:inline-flex',
         'align-items:center',
@@ -52,27 +62,69 @@
       return button;
     }
 
-    function injectImdbButtons() {
-      document.querySelectorAll(IMDB_LINK_SELECTOR).forEach((link) => {
-        const next = link.nextElementSibling;
-        if (next?.classList.contains(BUTTON_CLASS)) {
-          return; // already injected next to this link
-        }
+    function createImdbButton(link, href, title) {
+      const label = link.querySelector(':scope > span[class]');
+      if (!link.className && !label) return createStyledButton(href, 'ext.to', title);
 
-        const imdbId = extractImdbId(link.getAttribute('href') || '');
-        if (!imdbId) return;
-
-        const href = `https://ext.to/browse/?imdb_id=${encodeURIComponent(imdbId)}`;
-        link.insertAdjacentElement('afterend', createButton(href, 'ext.to', `Search ext.to for ${imdbId}`));
-      });
+      // Reuse the IMDb badge's classes so ext.to follows the same layout.
+      const button = createButton(href, 'ext.to', title);
+      button.className = `${link.className} ${BUTTON_CLASS}`.trim();
+      let badge = button;
+      if (label) {
+        badge = document.createElement('span');
+        badge.className = label.className;
+        badge.textContent = button.textContent;
+        button.replaceChildren(badge);
+      }
+      badge.style.backgroundColor = '#35c5f4';
+      badge.style.borderColor = '#35c5f4';
+      return button;
     }
 
-    // Sonarr/Radarr are single-page apps; content (including the IMDb link)
-    // loads and changes asynchronously as the user navigates between titles.
-    const observer = new MutationObserver(() => injectImdbButtons());
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    function syncImdbButtons() {
+      const links = new Map();
+      if (IMDB_PAGE_RE.test(location.pathname)) {
+        for (const link of document.querySelectorAll(IMDB_LINK_SELECTOR)) {
+          const imdbId = extractImdbId(link.href);
+          if (imdbId) links.set(link, imdbId);
+        }
+      }
 
-    injectImdbButtons();
+      for (const [link, { element }] of imdbButtons) {
+        if (links.has(link)) continue;
+        element.remove();
+        imdbButtons.delete(link);
+      }
+
+      for (const [link, imdbId] of links) {
+        const href = `https://ext.to/browse/?imdb_id=${encodeURIComponent(imdbId)}`;
+        const title = `Search ext.to for ${imdbId}`;
+        const parent = link.parentElement;
+        const linkBlock = parent?.firstElementChild === link && parent.matches(LINK_BLOCK_SELECTOR)
+          ? parent
+          : null;
+        const anchor = linkBlock || link;
+        const previous = imdbButtons.get(link);
+        if (previous?.element.previousElementSibling === anchor) {
+          if (previous.button.href !== href) {
+            previous.button.href = href;
+            previous.button.title = title;
+          }
+          continue;
+        }
+
+        previous?.element.remove();
+        const button = createImdbButton(link, href, title);
+        let element = button;
+        if (linkBlock) {
+          element = document.createElement('div');
+          element.className = linkBlock.className;
+          element.append(button);
+        }
+        anchor.after(element);
+        imdbButtons.set(link, { element, button });
+      }
+    }
 
     // --- Lidarr: albums have no IMDb link, so search ext.to by artist + album
     // title instead, resolved via Lidarr's own (same-origin) API. ---
@@ -95,13 +147,11 @@
       return match ? match[1] : null;
     }
 
-    let lidarrPlacementObserver = null;
-
-    function removeLidarrButton() {
-      document.getElementById(LIDARR_BUTTON_ID)?.remove();
-      lidarrPlacementObserver?.disconnect();
-      lidarrPlacementObserver = null;
-    }
+    let lidarrAlbumId = null;
+    let lidarrLookup = null;
+    let lidarrQuery = null;
+    let lidarrFallbackTimer;
+    let lidarrAllowFallback = false;
 
     // The "Links" badge (Discogs/AllMusic/etc.) sits in the same details row as
     // duration/release date/size/type; its class names are content-hashed by
@@ -112,15 +162,17 @@
       return badge?.parentElement || null;
     }
 
-    function tryPlaceLidarrButton(artistName, albumTitle, forceFixedFallback) {
-      if (document.getElementById(LIDARR_BUTTON_ID)) return true;
+    function placeLidarrButton() {
+      if (!lidarrQuery) return;
 
       const anchor = findLinksAnchor();
-      if (!anchor && !forceFixedFallback) return false;
+      const existing = document.getElementById(LIDARR_BUTTON_ID);
+      if (anchor && existing && anchor.nextElementSibling === existing) return;
+      if (!anchor && (existing || !lidarrAllowFallback)) return;
 
-      const query = `${artistName} ${albumTitle}`;
-      const href = `https://ext.to/browse/?q=${encodeURIComponent(query)}&cat=3`;
-      const button = createButton(href, 'Search ext.to', `Search ext.to for ${query}`);
+      existing?.remove();
+      const href = `https://ext.to/browse/?q=${encodeURIComponent(lidarrQuery)}&cat=3`;
+      const button = createStyledButton(href, 'Search ext.to', `Search ext.to for ${lidarrQuery}`);
       button.id = LIDARR_BUTTON_ID;
 
       if (anchor) {
@@ -130,55 +182,57 @@
         button.style.cssText += ';position:fixed;bottom:20px;right:20px;z-index:2147483647;box-shadow:0 2px 8px rgba(0,0,0,0.3);';
         document.body.appendChild(button);
       }
-
-      lidarrPlacementObserver?.disconnect();
-      lidarrPlacementObserver = null;
-      return true;
     }
 
-    async function refreshLidarrButton() {
-      removeLidarrButton();
-
+    async function syncLidarrButton() {
       const albumId = getAlbumIdFromPath();
+      if (albumId === lidarrAlbumId) {
+        placeLidarrButton();
+        return;
+      }
+
+      lidarrAlbumId = albumId;
+      lidarrLookup?.abort();
+      lidarrLookup = null;
+      lidarrQuery = null;
+      clearTimeout(lidarrFallbackTimer);
+      lidarrAllowFallback = false;
+      document.getElementById(LIDARR_BUTTON_ID)?.remove();
       if (!albumId) return;
 
       const apiKey = getLidarrApiKey();
       if (!apiKey) return;
 
+      const lookup = new AbortController();
+      lidarrLookup = lookup;
       try {
         const res = await fetch(`${location.origin}/api/v1/album`, {
           headers: { 'X-Api-Key': apiKey },
+          signal: lookup.signal,
         });
         if (!res.ok) return;
 
         const albums = await res.json();
+        if (lookup.signal.aborted || albumId !== getAlbumIdFromPath()) return;
         const album = albums.find((a) => a.foreignAlbumId === albumId || String(a.id) === albumId);
         if (!album) return;
 
-        const artistName = album.artist?.artistName || '';
-        const albumTitle = album.title;
-
-        // Lidarr's SPA may not have rendered the details row yet; keep trying
-        // as the DOM mutates, then fall back to a floating button after 5s.
-        if (tryPlaceLidarrButton(artistName, albumTitle, false)) return;
-
-        lidarrPlacementObserver = new MutationObserver(() => tryPlaceLidarrButton(artistName, albumTitle, false));
-        lidarrPlacementObserver.observe(document.body, { childList: true, subtree: true });
-
-        setTimeout(() => tryPlaceLidarrButton(artistName, albumTitle, true), 5000);
+        lidarrQuery = `${album.artist?.artistName || ''} ${album.title}`;
+        placeLidarrButton();
+        lidarrFallbackTimer = setTimeout(() => {
+          lidarrAllowFallback = true;
+          syncLidarrButton();
+        }, 5000);
       } catch (err) {
-        console.error('[arr ext.to button] Lidarr lookup failed', err);
+        if (!lookup.signal.aborted) console.error('[arr ext.to button] Lidarr lookup failed', err);
       }
     }
 
-    if (location.port === '8686') {
-      const originalPushState = history.pushState;
-      history.pushState = function (...args) {
-        originalPushState.apply(this, args);
-        setTimeout(refreshLidarrButton, 300);
-      };
-      window.addEventListener('popstate', () => setTimeout(refreshLidarrButton, 300));
+    // The apps navigate in place and can render or update their links after the URL changes.
+    const syncButtons = port === '8686' ? syncLidarrButton : syncImdbButtons;
+    const observer = new MutationObserver(syncButtons);
+    observer.observe(document.documentElement, { childList: true, subtree: true, attributeFilter: ['href'] });
+    window.addEventListener(window.onurlchange === null ? 'urlchange' : 'popstate', syncButtons);
 
-      refreshLidarrButton();
-    }
+    syncButtons();
   })();
