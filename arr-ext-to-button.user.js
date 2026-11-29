@@ -81,6 +81,35 @@
       return button;
     }
 
+    function syncImdbButton(link, imdbId) {
+      const href = `https://ext.to/browse/?imdb_id=${encodeURIComponent(imdbId)}`;
+      const title = `Search ext.to for ${imdbId}`;
+      const parent = link.parentElement;
+      const linkBlock = parent?.firstElementChild === link && parent.matches(LINK_BLOCK_SELECTOR)
+        ? parent
+        : null;
+      const anchor = linkBlock || link;
+      const previous = imdbButtons.get(link);
+      if (previous?.element.previousElementSibling === anchor) {
+        if (previous.button.href !== href) {
+          previous.button.href = href;
+          previous.button.title = title;
+        }
+        return;
+      }
+
+      previous?.element.remove();
+      const button = createImdbButton(link, href, title);
+      let element = button;
+      if (linkBlock) {
+        element = document.createElement('div');
+        element.className = linkBlock.className;
+        element.append(button);
+      }
+      anchor.after(element);
+      imdbButtons.set(link, { element, button });
+    }
+
     function syncImdbButtons() {
       const links = new Map();
       if (IMDB_PAGE_RE.test(location.pathname)) {
@@ -97,32 +126,7 @@
       }
 
       for (const [link, imdbId] of links) {
-        const href = `https://ext.to/browse/?imdb_id=${encodeURIComponent(imdbId)}`;
-        const title = `Search ext.to for ${imdbId}`;
-        const parent = link.parentElement;
-        const linkBlock = parent?.firstElementChild === link && parent.matches(LINK_BLOCK_SELECTOR)
-          ? parent
-          : null;
-        const anchor = linkBlock || link;
-        const previous = imdbButtons.get(link);
-        if (previous?.element.previousElementSibling === anchor) {
-          if (previous.button.href !== href) {
-            previous.button.href = href;
-            previous.button.title = title;
-          }
-          continue;
-        }
-
-        previous?.element.remove();
-        const button = createImdbButton(link, href, title);
-        let element = button;
-        if (linkBlock) {
-          element = document.createElement('div');
-          element.className = linkBlock.className;
-          element.append(button);
-        }
-        anchor.after(element);
-        imdbButtons.set(link, { element, button });
+        syncImdbButton(link, imdbId);
       }
     }
 
@@ -221,7 +225,7 @@
         placeLidarrButton();
         lidarrFallbackTimer = setTimeout(() => {
           lidarrAllowFallback = true;
-          syncLidarrButton();
+          void syncLidarrButton();
         }, 5000);
       } catch (err) {
         if (!lookup.signal.aborted) console.error('[arr ext.to button] Lidarr lookup failed', err);
