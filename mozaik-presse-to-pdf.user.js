@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         Mozaik - Download issue as PDF/ZIP
 // @namespace    local.mozaik-to-pdf
-// @version      0.4.0
+// @version      0.4.6
 // @description  Captures page tickets in the presse.mozaik.co (PressReader) viewer and downloads all pages as a ZIP of images or a PDF
 // @homepageURL  https://github.com/ocococococ/userscripts
 // @downloadURL  https://raw.githubusercontent.com/ocococococ/userscripts/main/mozaik-presse-to-pdf.user.js
 // @updateURL    https://raw.githubusercontent.com/ocococococ/userscripts/main/mozaik-presse-to-pdf.user.js
 // @match        https://presse.mozaik.co/*
+// @match        https://app.mozaik.co/press/*
+// @match        https://app.mozaik.co/pressreader*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -69,7 +71,7 @@
   }
 
   // Keeps the JSON answer of every IssueInfo call for the ZIP, and reads the
-  // page keys from GetPageKeys.
+  // page keys from GetPageKeys. Returns the number of page keys found.
   function recordIssueInfo(url, headers, text) {
     const method = ISSUE_INFO_RE.exec(url)?.[1];
     let issue;
@@ -79,18 +81,18 @@
       json = JSON.parse(text);
     } catch (err) {
       console.warn(LOG, `could not parse ${method} response`, url, err);
-      return;
+      return 0;
     }
-    if (!method || !issue) return;
+    if (!method || !issue) return 0;
     if (!issueInfoByIssue.has(issue)) issueInfoByIssue.set(issue, new Map());
     issueInfoByIssue.get(issue).set(method, json);
-    if (PAGE_KEYS_RE.test(url)) recordPageKeys(url, headers, issue, json);
+    return PAGE_KEYS_RE.test(url) ? recordPageKeys(url, headers, issue, json) : 0;
   }
 
   function recordPageKeys(url, headers, issue, json) {
     const keys = extractPageKeys(json);
     console.log(LOG, `GetPageKeys ${issue}: ${keys.size} key(s)`, json);
-    if (!keys.size) return;
+    if (!keys.size) return 0;
 
     if (!pageKeysByIssue.has(issue)) pageKeysByIssue.set(issue, new Map());
     const known = pageKeysByIssue.get(issue);
@@ -99,6 +101,7 @@
     currentIssue = issue;
     lastKeysRequest = { url: new URL(url, location.href).href, headers: headers || {} };
     updatePanel();
+    return keys.size;
   }
 
   function headersToObject(headers) {
@@ -200,17 +203,31 @@
   }
 
   // The viewer may only have asked for some pages; replay its request with
-  // pageNumber=0 (which returns every page) to fill any gaps.
+  // pageNumber=0&preview=false (which returns every page) to get the others.
+  // Throws when that fails: the captured keys alone would silently give a
+  // partial issue.
   async function refreshAllPageKeys() {
-    if (!lastKeysRequest) return;
-    const url = new URL(lastKeysRequest.url);
-    url.searchParams.set('pageNumber', '0');
-    try {
-      const res = await gmRequest(url.href, { headers: lastKeysRequest.headers });
-      recordIssueInfo(url.href, lastKeysRequest.headers, res.responseText);
-    } catch (err) {
-      console.warn(LOG, 'could not refresh page keys, using captured ones', err);
+    let reason = 'no request captured';
+    for (let attempt = 0; lastKeysRequest && attempt <= RETRIES; attempt++) {
+      // Read again on each try: the viewer may have sent newer headers.
+      const { url: lastUrl, headers } = lastKeysRequest;
+      const url = new URL(lastUrl);
+      url.searchParams.set('pageNumber', '0');
+      // On opening an issue the viewer sends preview=true, which only returns
+      // the cover's key; it sends preview=false once pages are being read.
+      url.searchParams.set('preview', 'false');
+      try {
+        const res = await gmRequest(url.href, { headers }); // NOSONAR: retries are sequential
+        const count = recordIssueInfo(url.href, headers, res.responseText);
+        if (count > 1) return;
+        reason = `server returned ${count} page key(s)`;
+      } catch (err) {
+        if (err instanceof CancelledError) throw err;
+        reason = err.message.replace(/ for https?:.*/, '');
+      }
+      console.warn(LOG, `page list attempt ${attempt + 1} failed: ${reason}`);
     }
+    throw new Error(`could not get the full page list (${reason}). Reload the viewer and try again.`);
   }
 
   function buildImageUrl(issue, page, key, scale) {
@@ -482,19 +499,23 @@
   // --- Download ---
 
   // "/france/diapason/20261023" -> {slug: "diapason", date: "2026-10-23"}
-  function parseViewerPath() {
-    const match = /\/([^/]+)\/(\d{4})(\d{2})(\d{2})\/?$/.exec(location.pathname);
+  // app.mozaik.co/pressreader has no such path, so fall back to the issue id:
+  // "f0402026112500000000001001" -> {slug: "f040", date: "2026-11-25"}
+  function parseIssueName(issue) {
+    const match =
+      /\/([^/]+)\/(\d{4})(\d{2})(\d{2})\/?$/.exec(location.pathname) ||
+      /^(\w{4})(20\d{2})(\d{2})(\d{2})\d+$/.exec(issue);
     return match ? { slug: match[1], date: `${match[2]}-${match[3]}-${match[4]}` } : null;
   }
 
   function buildBaseName(issue) {
-    const parsed = parseViewerPath();
+    const parsed = parseIssueName(issue);
     return parsed ? `${parsed.slug}-${parsed.date}` : issue;
   }
 
   // "le-monde-diplomatique" -> "Le Monde Diplomatique 2026-10-23"
   function buildTitle(issue) {
-    const parsed = parseViewerPath();
+    const parsed = parseIssueName(issue);
     if (!parsed) return issue;
     const name = parsed.slug
       .split('-')
@@ -519,7 +540,9 @@
         return { page, bytes: bytes.length };
       }
     };
-    const summary = { issue, title: buildTitle(issue), viewerUrl: location.href, scale, pages: pages.map(describe) };
+    // Without the query string: it holds a sign-in token on app.mozaik.co/pressreader.
+    const viewerUrl = location.origin + location.pathname;
+    const summary = { issue, title: buildTitle(issue), viewerUrl, scale, pages: pages.map(describe) };
     const answers = [...(issueInfoByIssue.get(issue) || [])];
     return [
       jsonFile(baseName, 'issue', summary),
@@ -700,9 +723,10 @@
     }
     stopButton.style.display = busy ? '' : 'none';
     if (!busy) {
-      const count = currentIssue ? pageKeysByIssue.get(currentIssue).size : 0;
+      // No page count here: until a download starts, only the keys of the pages
+      // shown so far are known (often just the cover).
       const keysText = currentIssue
-        ? `${currentIssue}: ${count} page key(s) captured`
+        ? `${buildTitle(currentIssue)}: ready, all pages will be downloaded`
         : 'Waiting for the viewer to load page keys...';
       setStatus(lastResult || keysText);
     }
