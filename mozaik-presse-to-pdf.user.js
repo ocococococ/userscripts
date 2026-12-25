@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mozaik - Download issue as PDF/ZIP
 // @namespace    local.mozaik-to-pdf
-// @version      0.5.0
+// @version      0.5.1
 // @description  Captures page tickets in the presse.mozaik.co (PressReader) viewer and downloads all pages as a ZIP of images or a PDF
 // @homepageURL  https://github.com/ocococococ/userscripts
 // @downloadURL  https://raw.githubusercontent.com/ocococococ/userscripts/main/mozaik-presse-to-pdf.user.js
@@ -534,6 +534,15 @@
     return null;
   }
 
+  // The issue's page count from the same answer, if seen.
+  function findPageCount(issue) {
+    for (const json of issueInfoByIssue.get(issue)?.values() || []) {
+      const count = Number(json?.Pages) || json?.PagesInfo?.length;
+      if (count > 0) return count;
+    }
+    return null;
+  }
+
   // "/france/le-monde/20261023" -> {name: "Le Monde", year: "2026", month: "10", day: "23"}
   // app.mozaik.co/pressreader has no such path, so fall back to the issue id:
   // "f0402026112500000000001001" -> {name: "F040", year: "2026", month: "11", day: "25"}
@@ -764,10 +773,12 @@
     }
     stopButton.style.display = busy ? '' : 'none';
     if (!busy) {
-      // No page count here: until a download starts, only the keys of the pages
-      // shown so far are known (often just the cover).
+      // Not the number of captured keys: until a download starts, only those of
+      // the pages shown so far are known (often just the cover).
+      const count = currentIssue && findPageCount(currentIssue);
+      const pagesText = count ? `all ${count} pages` : 'all pages';
       const keysText = currentIssue
-        ? `${buildTitle(currentIssue)}: ready, all pages will be downloaded`
+        ? `${buildTitle(currentIssue)}: ready, ${pagesText} will be downloaded`
         : 'Waiting for the viewer to load page keys...';
       setStatus(lastResult || keysText);
     }
