@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mozaik - Download issue as PDF/ZIP
 // @namespace    local.mozaik-to-pdf
-// @version      0.4.6
+// @version      0.5.0
 // @description  Captures page tickets in the presse.mozaik.co (PressReader) viewer and downloads all pages as a ZIP of images or a PDF
 // @homepageURL  https://github.com/ocococococ/userscripts
 // @downloadURL  https://raw.githubusercontent.com/ocococococ/userscripts/main/mozaik-presse-to-pdf.user.js
@@ -33,6 +33,21 @@
   const PDF_PAGE_WIDTH_PT = 595;
   // Scales tried by "Find best scale", smallest first.
   const PROBE_SCALES = [200, 300, 400, 500, 600, 800, 1000, 1200];
+
+  const MONTH_NAMES = [
+    'Janvier',
+    'F\u00e9vrier',
+    'Mars',
+    'Avril',
+    'Mai',
+    'Juin',
+    'Juillet',
+    'Ao\u00fbt',
+    'Septembre',
+    'Octobre',
+    'Novembre',
+    'D\u00e9cembre',
+  ];
 
   // issue id ("f6412026010100000000001001") -> Map(pageNumber -> ticket)
   const pageKeysByIssue = new Map();
@@ -77,8 +92,10 @@
     let issue;
     let json;
     try {
-      issue = new URL(url, location.href).searchParams.get('issue') || currentIssue;
       json = JSON.parse(text);
+      // GetIssueInfoByCid is asked by publication code and date: its issue id
+      // is only in the answer.
+      issue = new URL(url, location.href).searchParams.get('issue') || json?.Issue?.Issue || currentIssue;
     } catch (err) {
       console.warn(LOG, `could not parse ${method} response`, url, err);
       return 0;
@@ -358,6 +375,9 @@
     return (crc ^ 0xffffffff) >>> 0;
   }
 
+  // General purpose bit 11: entry names are UTF-8 (accented publication names).
+  const ZIP_UTF8_FLAG = 0x0800;
+
   function buildZip(files) {
     const encoder = new TextEncoder();
     const now = new Date();
@@ -375,6 +395,7 @@
       const local = new DataView(new ArrayBuffer(30));
       local.setUint32(0, 0x04034b50, true);
       local.setUint16(4, 20, true);
+      local.setUint16(6, ZIP_UTF8_FLAG, true);
       local.setUint16(10, dosTime, true);
       local.setUint16(12, dosDate, true);
       local.setUint32(14, crc, true);
@@ -387,6 +408,7 @@
       entry.setUint32(0, 0x02014b50, true);
       entry.setUint16(4, 20, true);
       entry.setUint16(6, 20, true);
+      entry.setUint16(8, ZIP_UTF8_FLAG, true);
       entry.setUint16(12, dosTime, true);
       entry.setUint16(14, dosDate, true);
       entry.setUint32(16, crc, true);
@@ -412,10 +434,15 @@
 
   // --- PDF (one JPEG per page, embedded untouched via DCTDecode) ---
 
-  // PDF literal string; non-ASCII is dropped since we don't emit UTF-16.
+  // PDF string: a literal one for ASCII, else UTF-16BE with a BOM, in hex.
   function pdfString(text) {
-    const escaped = text.replace(/[^\x20-\x7e]/g, '?').replace(/[\\()]/g, String.raw`\$&`);
-    return '(' + escaped + ')';
+    if (/^[\x20-\x7e]*$/.test(text)) return '(' + text.replace(/[\\()]/g, String.raw`\$&`) + ')';
+    let hex = 'FEFF';
+    for (let i = 0; i < text.length; i++) {
+      // UTF-16 code units on purpose, surrogates included.
+      hex += text.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0'); // NOSONAR
+    }
+    return `<${hex}>`;
   }
 
   // Only needed when page numbers aren't simply 1..N (missing pages):
@@ -498,30 +525,44 @@
 
   // --- Download ---
 
-  // "/france/diapason/20261023" -> {slug: "diapason", date: "2026-10-23"}
+  // The publication's name from the viewer's GetIssueInfo* answer, if seen.
+  function findPublicationName(issue) {
+    for (const json of issueInfoByIssue.get(issue)?.values() || []) {
+      const name = json?.Newspaper?.Name;
+      if (typeof name === 'string' && name.trim()) return name.trim();
+    }
+    return null;
+  }
+
+  // "/france/le-monde/20261023" -> {name: "Le Monde", year: "2026", month: "10", day: "23"}
   // app.mozaik.co/pressreader has no such path, so fall back to the issue id:
-  // "f0402026112500000000001001" -> {slug: "f040", date: "2026-11-25"}
+  // "f0402026112500000000001001" -> {name: "F040", year: "2026", month: "11", day: "25"}
   function parseIssueName(issue) {
     const match =
       /\/([^/]+)\/(\d{4})(\d{2})(\d{2})\/?$/.exec(location.pathname) ||
       /^(\w{4})(20\d{2})(\d{2})(\d{2})\d+$/.exec(issue);
-    return match ? { slug: match[1], date: `${match[2]}-${match[3]}-${match[4]}` } : null;
-  }
-
-  function buildBaseName(issue) {
-    const parsed = parseIssueName(issue);
-    return parsed ? `${parsed.slug}-${parsed.date}` : issue;
-  }
-
-  // "le-monde-diplomatique" -> "Le Monde Diplomatique 2026-10-23"
-  function buildTitle(issue) {
-    const parsed = parseIssueName(issue);
-    if (!parsed) return issue;
-    const name = parsed.slug
+    if (!match) return null;
+    const [, slug, year, month, day] = match;
+    const name = slug
       .split('-')
       .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
       .join(' ');
-    return `${name} ${parsed.date}`;
+    return { name, year, month, day };
+  }
+
+  // "Le Monde - 23 Octobre 2026", with the publication's real name when known.
+  function buildTitle(issue) {
+    const parsed = parseIssueName(issue);
+    const name = findPublicationName(issue) || parsed?.name || issue;
+    if (!parsed) return name === issue ? issue : `${name} - ${issue}`;
+    return `${name} - ${parsed.day} ${MONTH_NAMES[Number(parsed.month) - 1] || parsed.month} ${parsed.year}`;
+  }
+
+  // The title without the characters file systems refuse.
+  function buildBaseName(issue) {
+    return buildTitle(issue)
+      .replace(/[\\/:*?"<>|]/g, '-')
+      .trim();
   }
 
   function jsonFile(baseName, name, data) {
